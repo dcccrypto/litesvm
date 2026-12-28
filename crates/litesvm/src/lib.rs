@@ -1304,26 +1304,69 @@ impl LiteSVM {
             prioritization_fee,
             FeeFeatures {},
         );
-        let mut validated_fee_payer = false;
-        let mut payer_key = None;
+        let fee_payer_key = message.fee_payer();
+        // Agave always validates account 0 (`message.fee_payer()`) before loading the
+        // remaining accounts or metering loaded account data size:
+        // https://github.com/anza-xyz/agave/blob/v4.3.2/svm/src/transaction_processor.rs#L781-L817
+        let Some(mut fee_payer_account) = self.accounts.get_account(fee_payer_key) else {
+            error!("Payer account {fee_payer_key} not found.");
+            return ProcessedTransaction::failed(TransactionError::AccountNotFound, fee, None, 0);
+        };
+        let fee_payer_loaded_size =
+            TRANSACTION_ACCOUNT_BASE_SIZE.saturating_add(fee_payer_account.data().len());
+        if fee_payer_account.rent_epoch() != u64::MAX
+            && rent.is_exempt(fee_payer_account.lamports(), fee_payer_account.data().len())
+        {
+            fee_payer_account.set_rent_epoch(u64::MAX);
+        }
+        if let Err(e) = validate_fee_payer(
+            fee_payer_key,
+            &mut fee_payer_account,
+            0,
+            &rent,
+            fee,
+            relax_post_exec_min_balance_check,
+        ) {
+            return ProcessedTransaction::failed(e, fee, None, 0);
+        }
+        let payer_key = Some(*fee_payer_key);
 
         let mut loaded_tx_data_size =
             LoadedTransactionDataSize::with_max_size(tx_config.loaded_accounts_data_size_limit);
-
+        let mut accounts = Vec::with_capacity(account_keys.len());
         let mut pre_rent_state_infos = Vec::with_capacity(account_keys.len());
         let mut counted_programdata = HashSet::new();
-        let maybe_accounts = account_keys
-            .iter()
-            .enumerate()
-            .map(|(i, key)| {
+
+        // Agave meters the lookup tables when it loads the accounts, after the
+        // fee payer is validated, so exceeding the limit here is charged:
+        // https://github.com/anza-xyz/agave/blob/v4.3.2/svm/src/account_loader.rs#L535-L539
+        if let Err(e) = loaded_tx_data_size
+            .increase_calculated_data_size(
+                message
+                    .num_lookup_tables()
+                    .saturating_mul(ADDRESS_LOOKUP_TABLE_BASE_SIZE),
+            )
+            .and_then(|()| loaded_tx_data_size.increase_calculated_data_size(fee_payer_loaded_size))
+        {
+            return ProcessedTransaction::failed(e, fee, payer_key, loaded_tx_data_size.size());
+        }
+        pre_rent_state_infos.push(RentStateInfo::new_pre_exec(
+            &rent,
+            fee_payer_account.lamports(),
+            fee_payer_account.data().len(),
+            *fee_payer_account.owner(),
+            relax_post_exec_min_balance_check,
+        ));
+        accounts.push((*fee_payer_key, fee_payer_account));
+
+        let load_rest = account_keys.iter().enumerate().skip(1).try_for_each(
+            |(i, key)| -> solana_transaction_error::TransactionResult<()> {
                 let (loaded_size, account) = if solana_sdk_ids::sysvar::instructions::check_id(key)
                 {
                     // according to agave code sysvar accounts are 0 loaded size:
                     // https://github.com/anza-xyz/agave/blob/v4.2.0/svm/src/account_loader.rs#L613-L618
                     (0, construct_instructions_account(message)?)
                 } else {
-                    let is_instruction_account =
-                        SVMStaticMessage::is_instruction_account(message, i);
                     let (loaded_size, mut account) = self
                         .accounts
                         .get_account(key)
@@ -1343,26 +1386,6 @@ impl LiteSVM {
                         && rent.is_exempt(account.lamports(), account.data().len())
                     {
                         account.set_rent_epoch(u64::MAX);
-                    }
-                    if !validated_fee_payer && (!message.is_invoked(i) || is_instruction_account) {
-                        validate_fee_payer(
-                            key,
-                            &mut account,
-                            i as IndexOfAccount,
-                            &rent,
-                            fee,
-                            relax_post_exec_min_balance_check,
-                        )?;
-                        validated_fee_payer = true;
-                        payer_key = Some(*key);
-                        // Agave meters the lookup tables when it loads the accounts, after the
-                        // fee payer is validated, so exceeding the limit here is charged:
-                        // https://github.com/anza-xyz/agave/blob/v4.3.2/svm/src/account_loader.rs#L535-L539
-                        loaded_tx_data_size.increase_calculated_data_size(
-                            message
-                                .num_lookup_tables()
-                                .saturating_mul(ADDRESS_LOOKUP_TABLE_BASE_SIZE),
-                        )?;
                     }
                     (loaded_size, account)
                 };
@@ -1390,23 +1413,12 @@ impl LiteSVM {
                         )?;
                     }
                 }
-                Ok((*key, account))
-            })
-            .collect::<solana_transaction_error::TransactionResult<Vec<_>>>();
-        let accounts = match maybe_accounts {
-            Ok(accs) => accs,
-            Err(e) => {
-                return ProcessedTransaction::failed(e, fee, payer_key, loaded_tx_data_size.size())
-            }
-        };
-        if !validated_fee_payer {
-            error!("Failed to validate fee payer");
-            return ProcessedTransaction::failed(
-                TransactionError::AccountNotFound,
-                fee,
-                payer_key,
-                loaded_tx_data_size.size(),
-            );
+                accounts.push((*key, account));
+                Ok(())
+            },
+        );
+        if let Err(e) = load_rest {
+            return ProcessedTransaction::failed(e, fee, payer_key, loaded_tx_data_size.size());
         }
         let maybe_program_indices = tx
             .message()

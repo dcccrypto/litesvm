@@ -5,8 +5,10 @@ use {
     solana_compute_budget_interface::ComputeBudgetInstruction,
     solana_instruction::{error::InstructionError, Instruction},
     solana_keypair::Keypair,
-    solana_message::Message,
+    solana_message::{Message, MessageHeader},
     solana_rent::Rent,
+    solana_sdk_ids::sysvar,
+    solana_signature::Signature,
     solana_signer::Signer,
     solana_system_interface::instruction::transfer,
     solana_transaction::Transaction,
@@ -225,4 +227,53 @@ fn test_fee_that_drains_payer_of_failed_transaction_removes_it() {
     // A zero-lamport account does not exist, as when a successful transaction drains it.
     assert_eq!(svm.get_balance(&from), None);
     assert!(svm.get_account(&from).is_none());
+}
+
+#[test_log::test]
+fn test_instructions_sysvar_as_fee_payer_is_rejected() {
+    // Agave always validates account 0 (`message.fee_payer()`) from accounts-db
+    // rather than constructing the instructions sysvar and falling through to
+    // account 1.
+    let mut svm = LiteSVM::new().with_sigverify(false);
+    let bystander = Address::new_unique();
+    let initial_balance = 1_000_000_000;
+    svm.airdrop(&bystander, initial_balance).unwrap();
+
+    let tx = Transaction {
+        signatures: vec![Signature::default()],
+        message: Message {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![sysvar::instructions::id(), bystander],
+            recent_blockhash: svm.latest_blockhash(),
+            instructions: vec![],
+        },
+    };
+    let signature = tx.signatures[0];
+
+    // Without a stored account at sysvar::instructions, account 0 is missing
+    // and bystander must not be charged.
+    let err = svm.send_transaction(tx.clone()).unwrap_err();
+    assert_eq!(err.err, TransactionError::AccountNotFound);
+    assert_eq!(svm.get_balance(&bystander), Some(initial_balance));
+    assert!(svm.get_transaction(&signature).is_none());
+
+    // Even if a sysvar-owned account exists at sysvar::instructions, account 0
+    // is not a system account and must fail with InvalidAccountForFee.
+    svm.set_account(
+        sysvar::instructions::id(),
+        Account {
+            lamports: initial_balance,
+            owner: sysvar::id(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let err = svm.send_transaction(tx).unwrap_err();
+    assert_eq!(err.err, TransactionError::InvalidAccountForFee);
+    assert_eq!(svm.get_balance(&bystander), Some(initial_balance));
+    assert!(svm.get_transaction(&signature).is_none());
 }
