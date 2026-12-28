@@ -29,10 +29,12 @@ pub fn create_blockhash(bytes: &[u8]) -> Hash {
 pub fn construct_instructions_account(
     message: &SanitizedMessage,
 ) -> Result<AccountSharedData, TransactionError> {
-    // Fails when serialized instruction offsets exceed u16::MAX; LiteSVM does
-    // not enforce the packet size limit, so oversized transactions can get here.
+    // Fails when serialized instruction offsets exceed u16::MAX (reachable by
+    // valid v1 transactions within the 4 KiB wire limit). Agave maps this to
+    // MaxLoadedAccountsDataSizeExceeded:
+    // https://github.com/anza-xyz/agave/blob/v4.3.2/svm/src/account_loader.rs#L677-L679
     let data = construct_instructions_data(&message.decompile_instructions())
-        .map_err(|_| TransactionError::SanitizeFailure)?;
+        .map_err(|_| TransactionError::MaxLoadedAccountsDataSizeExceeded)?;
     Ok(AccountSharedData::from(Account {
         data,
         owner: solana_sdk_ids::sysvar::id(),

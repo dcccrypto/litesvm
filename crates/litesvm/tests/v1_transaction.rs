@@ -5,10 +5,11 @@ use {
         MAX_COMPUTE_UNIT_LIMIT, MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES,
     },
     solana_compute_budget_interface::ComputeBudgetInstruction,
-    solana_instruction::{error::InstructionError, Instruction},
+    solana_instruction::{account_meta::AccountMeta, error::InstructionError, Instruction},
     solana_keypair::Keypair,
     solana_message::{v1, v1::TransactionConfig, VersionedMessage},
     solana_native_token::LAMPORTS_PER_SOL,
+    solana_sdk_ids::{system_program, sysvar},
     solana_signer::Signer,
     solana_system_interface::instruction::transfer,
     solana_transaction::versioned::VersionedTransaction,
@@ -163,5 +164,55 @@ fn test_v1_ignores_compute_budget_instructions() {
     assert_eq!(
         svm.get_balance(&to).unwrap(),
         LAMPORTS_PER_SOL + transfer_amount
+    );
+}
+
+#[test_log::test]
+fn test_v1_instructions_sysvar_overflow() {
+    // A valid v1 transaction within the 4 KiB wire limit can still overflow the
+    // u16 instruction offsets of the instructions sysvar. Agave rejects it
+    // fees-only with MaxLoadedAccountsDataSizeExceeded:
+    // https://github.com/anza-xyz/agave/blob/v4.3.2/svm/src/account_loader.rs#L677-L679
+    const NUM_INSTRUCTIONS: usize = 64;
+    const ACCOUNTS_PER_INSTRUCTION: usize = 31;
+
+    let from_keypair = Keypair::new();
+    let from = from_keypair.pubkey();
+
+    let mut svm = LiteSVM::new();
+    svm.airdrop(&from, LAMPORTS_PER_SOL).unwrap();
+
+    let ix = Instruction {
+        program_id: system_program::id(),
+        accounts: vec![
+            AccountMeta::new_readonly(sysvar::instructions::id(), false);
+            ACCOUNTS_PER_INSTRUCTION
+        ],
+        data: vec![],
+    };
+    let instructions = vec![ix; NUM_INSTRUCTIONS];
+    let message = v1::Message::try_compile_with_config(
+        &from,
+        &instructions,
+        svm.latest_blockhash(),
+        permissive_config(),
+    )
+    .unwrap();
+    assert!(1 + message.size() + v1::SIGNATURE_SIZE <= v1::MAX_TRANSACTION_SIZE);
+
+    let tx =
+        VersionedTransaction::try_new(VersionedMessage::V1(message), &[&from_keypair]).unwrap();
+    let signature = tx.signatures[0];
+    let err = svm.send_transaction(tx).unwrap_err();
+
+    assert_eq!(err.err, TransactionError::MaxLoadedAccountsDataSizeExceeded);
+    assert_eq!(svm.get_balance(&from), Some(LAMPORTS_PER_SOL - BASE_FEE));
+    assert_eq!(
+        svm.get_transaction(&signature)
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .err,
+        TransactionError::MaxLoadedAccountsDataSizeExceeded
     );
 }
