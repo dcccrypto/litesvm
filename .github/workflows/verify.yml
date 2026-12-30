@@ -1,0 +1,357 @@
+name: verify
+
+on:
+  push:
+    branches:
+      - ci/verify-feature-set-environments
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test Suite
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_SBF_VERSION: "4.5.0"
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          # The first parent of the PR merge commit is the base branch.
+          fetch-depth: 2
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      # Keep this check: `cargo build-sbf -- --locked` updates a stale lockfile
+      # before the inner cargo build sees `--locked`.
+      - name: Check test program lockfile
+        working-directory: crates/litesvm/test_programs
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Cache compiled test programs
+        id: test-programs-cache
+        uses: actions/cache@v6
+        with:
+          path: crates/litesvm/test_programs/target/deploy
+          key: test-programs-cargo-build-sbf-${{ env.CARGO_BUILD_SBF_VERSION }}-${{ hashFiles('crates/litesvm/test_programs/**', '!crates/litesvm/test_programs/target/**') }}
+
+      - name: Install cargo-build-sbf and build test programs
+        if: steps.test-programs-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install "cargo-build-sbf@${CARGO_BUILD_SBF_VERSION}" --locked
+          cd crates/litesvm/test_programs && cargo build-sbf -- --locked
+
+      - name: Run tests
+        run: cargo test --locked --features precompiles
+
+      - name: Run register tracing tests
+        run: cargo test --locked -p litesvm --features register-tracing --test counter_test
+
+      - name: Run SPL tests
+        run: cargo test --locked -p litesvm-token --features token-2022
+
+      - name: Report LiteSVM dependency changes
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        shell: bash
+        run: |
+          base=$(mktemp -d)
+          git archive HEAD^1 | tar -x -C "$base"
+          count_dependencies() {
+            cargo tree --locked -p litesvm --target all --edges normal,build --prefix none "$@" |
+              awk 'NR == 1 { root = $0; next } { sub(/ \(\*\)$/, "") } NF && $0 != root' | sort -u | wc -l
+          }
+          for features in default all; do
+            flags=()
+            if [[ "$features" == all ]]; then flags+=(--all-features); fi
+            before=$(count_dependencies --manifest-path "$base/Cargo.toml" "${flags[@]}")
+            after=$(count_dependencies "${flags[@]}")
+            printf 'LiteSVM dependencies (%s features, all targets) %d → %d (%+d)\n\n' \
+              "$features" "$before" "$after" "$((after - before))" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+  lints:
+    name: Lints
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Install Rust nightly (rustfmt)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+
+      - name: Run cargo fmt
+        run: cargo +nightly fmt --all -- --check
+
+      - name: Install Rust stable (clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run cargo clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Check LiteSVM with all features
+        run: cargo check --locked -p litesvm --lib --all-features
+
+      - name: Reject solana-instruction 3.5.0 without the v4 type re-exports
+        run: |
+          if output=$(cargo update --offline --dry-run -p solana-instruction@3 --precise 3.5.0 2>&1); then
+            echo "Downstream builds could resolve incompatible Instruction types"
+            exit 1
+          fi
+          grep -F 'solana-instruction = "^3.5.1"' <<< "$output"
+
+  audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tool: cargo-audit
+
+      - name: Audit workspace dependencies
+        run: cargo audit
+
+      - name: Audit test program dependencies
+        run: cargo audit -f crates/litesvm/test_programs/Cargo.lock
+
+  node:
+    name: Node Checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/node-litesvm
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: crates/node-litesvm/yarn.lock
+
+      - name: Install dependencies
+        run: yarn install --immutable
+
+      - name: Lint JS/TS
+        run: yarn lint:js
+
+      - name: Audit production dependencies
+        run: yarn npm audit --recursive --environment production
+
+      - name: Build VitePress docs
+        run: yarn predocs && yarn docs:build
+
+      - name: Smoke test default Node register tracing
+        run: |
+          yarn napi build --platform --output-dir litesvm --dts internal.d.ts --js internal.js -- --locked
+          export SBF_TRACE_DIR="$(mktemp -d)"
+          node -r ts-node/register -r tsconfig-paths/register --test tests/counter.test.ts
+          test -s "$(find "$SBF_TRACE_DIR" -name '*.regs' -print -quit)"
+
+  fault:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_SBF_VERSION: "4.5.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build test programs and a program that calls sol_blake3
+        run: |
+          cargo install "cargo-build-sbf@${CARGO_BUILD_SBF_VERSION}" --locked
+          (cd crates/litesvm/test_programs && cargo build-sbf -- --locked)
+          p="$RUNNER_TEMP/blake"; mkdir -p "$p/src"
+          cat > "$p/Cargo.toml" <<'TOML'
+          [package]
+          name = "blake"
+          version = "0.1.0"
+          edition = "2021"
+          [lib]
+          crate-type = ["cdylib"]
+          [dependencies]
+          solana-define-syscall = "4.0"
+          solana-program-entrypoint = "3.0"
+          solana-account-info = "3.0"
+          solana-program-error = "3.0"
+          solana-pubkey = "4.2"
+          [workspace]
+          TOML
+          cat > "$p/src/lib.rs" <<'RS'
+          #![cfg(target_os = "solana")]
+          use {solana_account_info::AccountInfo, solana_program_error::ProgramError, solana_pubkey::Pubkey};
+          solana_program_entrypoint::entrypoint!(p);
+          fn p(_: &Pubkey, _: &[AccountInfo], input: &[u8]) -> Result<(), ProgramError> {
+              let vals: [&[u8]; 1] = [input];
+              let mut out = [0u8; 32];
+              let r = unsafe { solana_define_syscall::definitions::sol_blake3(vals.as_ptr() as *const u8, 1, out.as_mut_ptr()) };
+              if r != 0 || out == [0u8; 32] { return Err(ProgramError::Custom(1)); }
+              Ok(())
+          }
+          RS
+          for a in v0 v3; do
+            (cd "$p" && cargo build-sbf --arch $a --sbf-out-dir "$RUNNER_TEMP/out_$a")
+          done
+      - name: Probe on untouched master and with the repair
+        run: |
+          cat > "$RUNNER_TEMP/zz_probe.rs" <<'RS'
+          use {
+              agave_feature_set::FeatureSet, litesvm::LiteSVM, solana_account::Account, solana_address::{address, Address},
+              solana_compute_budget::compute_budget::ComputeBudget,
+              solana_instruction::{account_meta::AccountMeta, Instruction},
+              solana_keypair::Keypair, solana_message::Message, solana_signer::Signer, solana_transaction::Transaction,
+          };
+          fn send(svm: &mut LiteSVM, id: Address, accts: Vec<AccountMeta>, data: Vec<u8>) -> String {
+              let kp = Keypair::new();
+              svm.airdrop(&kp.pubkey(), 1_000_000_000).unwrap();
+              let ix = Instruction { program_id: id, accounts: accts, data };
+              let tx = Transaction::new(&[&kp], Message::new(&[ix], Some(&kp.pubkey())), svm.latest_blockhash());
+              match svm.send_transaction(tx) {
+                  Ok(m) => format!("OK cu={}", m.compute_units_consumed),
+                  Err(e) => format!("ERR {:?} | {}", e.err, e.meta.logs.join(" / ")),
+              }
+          }
+          fn counter(mut svm: LiteSVM) -> String {
+              let (id, c) = (Address::new_unique(), Address::new_unique());
+              let so = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/test_programs/target/deploy/counter.so")).unwrap();
+              svm.add_program(id, &so).unwrap();
+              svm.set_account(c, Account { lamports: 1_000_000_000, data: vec![0; 4], owner: id, ..Default::default() }).unwrap();
+              send(&mut svm, id, vec![AccountMeta::new(c, false)], vec![0])
+          }
+          fn depth16() -> ComputeBudget {
+              let mut b = ComputeBudget::new_with_defaults(false);
+              b.max_call_depth = 16;
+              b
+          }
+          fn report(label: &str, f: impl FnOnce() -> String + std::panic::UnwindSafe) {
+              match std::panic::catch_unwind(f) {
+                  Ok(s) => println!("PROBE {label}: {s}"),
+                  Err(_) => println!("PROBE {label}: PANIC"),
+              }
+          }
+          #[test]
+          fn probe() {
+              for v in ["v0", "v3"] {
+                  report(&format!("blake3 {v} after new().with_feature_set(all_enabled)"), || {
+                      let mut svm = LiteSVM::new().with_feature_set(FeatureSet::all_enabled());
+                      let id = Address::new_unique();
+                      let so = std::fs::read(format!("{}/out_{v}/blake.so", std::env::var("RUNNER_TEMP").unwrap())).unwrap();
+                      if let Err(e) = svm.add_program(id, &so) { return format!("add_program {e:?}"); }
+                      send(&mut svm, id, vec![], vec![1, 2, 3])
+                  });
+              }
+              report("memo loaded by new(), then with_feature_set(all_enabled)", || {
+                  let mut svm = LiteSVM::new().with_feature_set(FeatureSet::all_enabled());
+                  send(&mut svm, address!("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"), vec![], b"hi".to_vec())
+              });
+              report("new()", || counter(LiteSVM::new()));
+              report("depth16: new().with_compute_budget", || counter(LiteSVM::new().with_compute_budget(depth16())));
+              report("depth16: new().with_compute_budget.with_feature_set(mainnet)", || {
+                  counter(LiteSVM::new().with_compute_budget(depth16()).with_feature_set(LiteSVM::mainnet_feature_set()))
+              });
+              report("depth16: new().with_feature_set(mainnet).with_compute_budget", || {
+                  counter(LiteSVM::new().with_feature_set(LiteSVM::mainnet_feature_set()).with_compute_budget(depth16()))
+              });
+              report("depth16: new().with_compute_budget.with_builtins", || {
+                  counter(LiteSVM::new().with_compute_budget(depth16()).with_builtins())
+              });
+          }
+          RS
+          for ref in 0aea58d7fc714d051f131ea20ebef63783a7a107 62302852585ef7fd0b87c5e7fc4d606288bd4be5; do
+            git checkout -qf $ref
+            cp "$RUNNER_TEMP/zz_probe.rs" crates/litesvm/tests/zz_probe.rs
+            echo "######## $ref debug"
+            cargo test --locked -p litesvm --test zz_probe -- --nocapture 2>&1 | grep -E 'PROBE|panicked|^error|test result' | sed "s/^/[$ref] /"
+            echo "######## $ref release"
+            cargo test --release --locked -p litesvm --test zz_probe -- --nocapture 2>&1 | grep -E 'PROBE|panicked|^error|test result' | sed "s/^/[$ref release] /"
+            rm crates/litesvm/tests/zz_probe.rs
+          done
+      - name: New unit test without the repair line must fail, with it pass
+        run: |
+          git checkout -qf 62302852585ef7fd0b87c5e7fc4d606288bd4be5
+          sed -i '/fn set_feature_set(&mut self, feature_set: FeatureSet) {/,/^    }/{/self.accounts.environments = self.create_program_runtime_environments();/d}' crates/litesvm/src/lib.rs
+          git diff
+          set +e
+          cargo test --locked -p litesvm --lib with_feature_set_updates_the_syscalls > red.txt 2>&1
+          code=$?
+          set -e
+          cat red.txt
+          test $code -ne 0
+          grep 'with_feature_set_updates_the_syscalls ... FAILED' red.txt
+          grep 'assertion failed: has_syscall' red.txt
+          git checkout -qf 62302852585ef7fd0b87c5e7fc4d606288bd4be5
+          cargo test --locked -p litesvm --lib with_feature_set_updates_the_syscalls 2>&1 | tee green.txt
+          grep 'with_feature_set_updates_the_syscalls ... ok' green.txt
+
+  debugger:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        which: [base, fix, fix-without-the-test-edit]
+    env:
+      CARGO_BUILD_SBF_VERSION: "4.5.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ matrix.which == 'base' && '0aea58d7fc714d051f131ea20ebef63783a7a107' || '62302852585ef7fd0b87c5e7fc4d606288bd4be5' }}
+      - if: matrix.which == 'fix-without-the-test-edit'
+        run: git checkout 0aea58d7fc714d051f131ea20ebef63783a7a107 -- crates/litesvm/tests/debugger.rs
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          cargo install "cargo-build-sbf@${CARGO_BUILD_SBF_VERSION}" --locked
+          cd crates/litesvm/test_programs && cargo build-sbf -- --locked
+      - name: Debugger test, three runs
+        run: |
+          cargo test --locked -p litesvm --features register-tracing --test debugger --no-run
+          fails=0
+          for i in 1 2 3; do
+            timeout 600 cargo test --locked -p litesvm --features register-tracing --test debugger -- --nocapture > run$i.txt 2>&1 || fails=$((fails+1))
+            grep -E 'panicked|test result|unsupported|^test ' run$i.txt | head -20 || true
+          done
+          echo "DEBUGGER ${{ matrix.which }} failed_runs=$fails of 3"
+
+  node_tests:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_SBF_VERSION: "4.5.0"
+    defaults:
+      run:
+        working-directory: crates/node-litesvm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: crates/node-litesvm/yarn.lock
+      - uses: dtolnay/rust-toolchain@stable
+      - run: yarn install --immutable
+      - run: yarn build
+      - run: yarn test
