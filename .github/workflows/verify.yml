@@ -280,9 +280,26 @@ jobs:
               report("depth16: new().with_compute_budget.with_builtins", || {
                   counter(LiteSVM::new().with_compute_budget(depth16()).with_builtins())
               });
+              report("frame8k: new().with_compute_budget.with_feature_set(mainnet)", || {
+                  let mut b = ComputeBudget::new_with_defaults(false);
+                  b.stack_frame_size = 8192;
+                  counter(LiteSVM::new().with_compute_budget(b).with_feature_set(LiteSVM::mainnet_feature_set()))
+              });
+              for v in ["v0", "v3"] {
+                  report(&format!("add blake3 {v} after with_feature_set(default)"), || {
+                      let mut svm = LiteSVM::new().with_feature_set(FeatureSet::default());
+                      let so = std::fs::read(format!("{}/out_{v}/blake.so", std::env::var("RUNNER_TEMP").unwrap())).unwrap();
+                      format!("add_program {:?}", svm.add_program(Address::new_unique(), &so))
+                  });
+              }
+              let t = std::time::Instant::now();
+              for _ in 0..200 {
+                  std::hint::black_box(LiteSVM::new());
+              }
+              println!("PROBE LiteSVM::new x200 took {:?}", t.elapsed());
           }
           RS
-          for ref in 0aea58d7fc714d051f131ea20ebef63783a7a107 62302852585ef7fd0b87c5e7fc4d606288bd4be5; do
+          for ref in 0aea58d7fc714d051f131ea20ebef63783a7a107 99ac1ccd562ac66c36234b18089166937c2626f8; do
             git checkout -qf $ref
             cp "$RUNNER_TEMP/zz_probe.rs" crates/litesvm/tests/zz_probe.rs
             echo "######## $ref debug"
@@ -293,7 +310,7 @@ jobs:
           done
       - name: New unit test without the repair line must fail, with it pass
         run: |
-          git checkout -qf 62302852585ef7fd0b87c5e7fc4d606288bd4be5
+          git checkout -qf 99ac1ccd562ac66c36234b18089166937c2626f8
           sed -i '/fn set_feature_set(&mut self, feature_set: FeatureSet) {/,/^    }/{/self.accounts.environments = self.create_program_runtime_environments();/d}' crates/litesvm/src/lib.rs
           git diff
           set +e
@@ -304,7 +321,7 @@ jobs:
           test $code -ne 0
           grep 'with_feature_set_updates_the_syscalls ... FAILED' red.txt
           grep 'assertion failed: has_syscall' red.txt
-          git checkout -qf 62302852585ef7fd0b87c5e7fc4d606288bd4be5
+          git checkout -qf 99ac1ccd562ac66c36234b18089166937c2626f8
           cargo test --locked -p litesvm --lib with_feature_set_updates_the_syscalls 2>&1 | tee green.txt
           grep 'with_feature_set_updates_the_syscalls ... ok' green.txt
 
@@ -320,7 +337,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ matrix.which == 'base' && '0aea58d7fc714d051f131ea20ebef63783a7a107' || '62302852585ef7fd0b87c5e7fc4d606288bd4be5' }}
+          ref: ${{ matrix.which == 'base' && '0aea58d7fc714d051f131ea20ebef63783a7a107' || '99ac1ccd562ac66c36234b18089166937c2626f8' }}
       - if: matrix.which == 'fix-without-the-test-edit'
         run: git checkout 0aea58d7fc714d051f131ea20ebef63783a7a107 -- crates/litesvm/tests/debugger.rs
       - uses: dtolnay/rust-toolchain@stable
@@ -329,11 +346,12 @@ jobs:
           cd crates/litesvm/test_programs && cargo build-sbf -- --locked
       - name: Debugger test, three runs
         run: |
-          cargo test --locked -p litesvm --features register-tracing --test debugger --no-run
+          cargo test --locked -p litesvm --features sbpf-debugger --test debugger --no-run
           fails=0
           for i in 1 2 3; do
-            timeout 600 cargo test --locked -p litesvm --features register-tracing --test debugger -- --nocapture > run$i.txt 2>&1 || fails=$((fails+1))
+            timeout 600 cargo test --locked -p litesvm --features sbpf-debugger --test debugger -- --nocapture > run$i.txt 2>&1 || fails=$((fails+1))
             grep -E 'panicked|test result|unsupported|^test ' run$i.txt | head -20 || true
+            grep -q 'test_cpi_with_debugger' run$i.txt || { echo "debugger test did not run"; exit 1; }
           done
           echo "DEBUGGER ${{ matrix.which }} failed_runs=$fails of 3"
 
