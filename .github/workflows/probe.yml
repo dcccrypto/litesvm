@@ -1,0 +1,45 @@
+name: probe
+on:
+  push:
+    branches: [ci/probe-feature-set-1231]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: ours
+      - uses: actions/checkout@v7
+        with:
+          repository: LiteSVM/litesvm
+          ref: master
+          fetch-depth: 0
+          path: up
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: up
+      - name: Probe the three trees
+        working-directory: up
+        run: |
+          git config user.name probe
+          git config user.email probe@users.noreply.github.com
+          git fetch -q origin pull/514/head
+          first=$(git rev-parse FETCH_HEAD)
+          git fetch -q origin pull/518/head
+          second=$(git rev-parse FETCH_HEAD)
+          base=$(git rev-parse origin/master)
+          echo "SHAS master=$base first=$first second=$second"
+          run() {
+            cp "$GITHUB_WORKSPACE/ours/probe/zz_probe.rs" crates/litesvm/tests/zz_probe.rs
+            echo "######## $1"
+            cargo test --locked -p litesvm --test zz_probe -- --nocapture 2>&1 | tee out.txt | grep -E 'PROBE|panicked|called `Result|^error|test result'
+            rm crates/litesvm/tests/zz_probe.rs
+          }
+          git checkout -qf "$base"; run "A master"
+          git merge -q --no-edit "$first"; run "B master plus first"
+          git merge -q --no-edit "$second"; run "C master plus both"
+          cargo test --locked -p litesvm --features precompiles 2>&1 | grep -E 'test result|^error|FAILED|panicked' | head -60
